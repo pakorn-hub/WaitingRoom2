@@ -1,200 +1,192 @@
 const POLL_MS = 5000;
-const HISTORY_MINUTES = 30; // <-- change to 60 for 1 hour, etc.
+const HISTORY_MINUTES = 60;
 const MAX_POINTS = Math.ceil((HISTORY_MINUTES * 60 * 1000) / POLL_MS);
 
 export class WRMonitorDO {
   constructor(state, env) {
     this.state = state;
     this.env = env;
-
-    this.clients = new Set(); // ReadableStream controllers
-    this.fetching = null;
-
+    this.clients = new Set();
+    
+    // Robust default state
     this.last = {
-      ts: 0,
-      status: "unknown",
+      ts: Date.now(),
+      status: "not_queueing",
       estimated_total_active_users: 0,
       estimated_queued_users: 0,
       max_estimated_time_minutes: 0,
+      velocity: 0
     };
-
-    this.history = []; // array of samples
+    this.history = [];
+    this.roomId = null;
 
     this.state.blockConcurrencyWhile(async () => {
-      const saved = await this.state.storage.get("history");
-      if (Array.isArray(saved)) this.history = saved;
-
-      const lastSaved = await this.state.storage.get("last");
-      if (lastSaved && typeof lastSaved === "object") this.last = lastSaved;
+        try {
+            const savedHist = await this.state.storage.get("history");
+            if (Array.isArray(savedHist)) this.history = savedHist;
+            
+            const savedLast = await this.state.storage.get("last");
+            if (savedLast) this.last = savedLast;
+            
+            const savedId = await this.state.storage.get("wr_id");
+            if (savedId) this.roomId = savedId;
+        } catch(e) {
+            // Ignore storage errors on init to prevent crash
+        }
     });
   }
 
   async fetch(req) {
     const url = new URL(req.url);
 
-    if (url.pathname === "/api/stats") {
-      const stats = await this.getFreshStats();
-      return json(stats);
+    // 1. Initialize Room ID (Idempotent)
+    const queryId = url.searchParams.get("wr_id");
+    if (queryId && queryId !== this.roomId) {
+        this.roomId = queryId;
+        await this.state.storage.put("wr_id", queryId);
     }
 
-    if (url.pathname === "/api/history") {
-      // Ensure we have a fresh-ish point before returning history
-      await this.getFreshStats();
-      return json({
-        poll_ms: POLL_MS,
-        history_minutes: HISTORY_MINUTES,
-        history: this.history,
-        latest: this.last,
-      });
-    }
-
-    if (url.pathname === "/sse") {
-      await this.ensureAlarm();
-
-      const encoder = new TextEncoder();
-      const self = this;
-
-      const stream = new ReadableStream({
-        async start(controller) {
-          self.clients.add(controller);
-
-          // send latest immediately
-          const stats = await self.getFreshStats();
-          controller.enqueue(encoder.encode("data: " + JSON.stringify(stats) + "\n\n"));
-
-          // heartbeat
-          const hb = setInterval(() => {
-            try { controller.enqueue(encoder.encode(": ping\n\n")); } catch {}
-          }, 15000);
-
-          req.signal.addEventListener("abort", () => {
-            clearInterval(hb);
-            self.clients.delete(controller);
-            try { controller.close(); } catch {}
-          }, { once: true });
-        },
-        cancel(controller) {
-          self.clients.delete(controller);
+    // 2. Control Action (Write)
+    if (url.pathname === "/control") {
+        if (!this.roomId) return new Response("Room ID not set", { status: 400 });
+        
+        let body;
+        try { body = await req.json(); } catch(e) { return new Response("Bad JSON", { status: 400 }); }
+        
+        const action = body.action;
+        let payload = {};
+        
+        // SAFETY: Only allow specific known actions
+        if (action === "emergency_stop") {
+            // Queue All = TRUE (Instant Stop)
+            payload = { queue_all: true }; 
+        } else if (action === "resume") {
+            // Queue All = FALSE (Resume) + Reset Rate
+            payload = { queue_all: false, new_users_per_minute: 2000 }; 
+        } else {
+            return new Response("Unknown Action", { status: 400 });
         }
+
+        const success = await this.updateWaitingRoom(payload);
+        
+        // Trigger immediate update
+        await this.alarm(); 
+        
+        return new Response(JSON.stringify({ success, action }), {
+            headers: { "Content-Type": "application/json" }
+        });
+    }
+
+    // 3. SSE Stream (Read)
+    if (url.pathname === "/sse") {
+      // Ensure alarm is running
+      const alarm = await this.state.storage.getAlarm();
+      if (!alarm) await this.state.storage.setAlarm(Date.now() + 100);
+
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+      this.clients.add(writer);
+
+      // Send immediate snapshot
+      try {
+          writer.write(encoder.encode("data: " + JSON.stringify(this.last) + "\n\n"));
+      } catch(e) {}
+
+      req.signal.addEventListener("abort", () => {
+        this.clients.delete(writer);
       });
 
-      return new Response(stream, {
+      return new Response(readable, {
         headers: {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache, no-store, must-revalidate",
-          "connection": "keep-alive",
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          "Connection": "keep-alive",
         },
       });
     }
 
-    return new Response("Not found", { status: 404 });
+    return new Response("OK");
   }
 
   async alarm() {
-    const stats = await this.getFreshStats(true);
-    this.broadcast(stats);
+    if (!this.roomId) return;
 
-    if (this.clients.size > 0) {
-      await this.state.storage.setAlarm(Date.now() + POLL_MS);
+    const stats = await this.fetchWaitingRoomStatus(this.roomId);
+    
+    if (stats) {
+        // Validation: Ensure numbers are numbers
+        const currentActive = Number(stats.estimated_total_active_users || 0);
+        
+        // Velocity Calculation
+        const prev = this.history.length > 0 ? this.history[this.history.length - 1] : null;
+        const velocity = prev ? (currentActive - prev.active) : 0;
+        
+        this.last = { ...stats, velocity, ts: Date.now() };
+        
+        this.pushHistory(this.last);
+        
+        await this.state.storage.put("last", this.last);
+        // Optimize: Save history every 10th tick or similar if needed, but every tick is safer for accuracy
+        await this.state.storage.put("history", this.history);
+        
+        this.broadcast(this.last);
     }
+
+    // Schedule next poll
+    await this.state.storage.setAlarm(Date.now() + POLL_MS);
   }
 
-  async ensureAlarm() {
-    const alarm = await this.state.storage.getAlarm();
-    if (!alarm) await this.state.storage.setAlarm(Date.now() + 1);
-  }
-
-  broadcast(stats) {
+  broadcast(data) {
     const encoder = new TextEncoder();
-    const msg = encoder.encode("data: " + JSON.stringify(stats) + "\n\n");
-
-    for (const c of this.clients) {
-      try { c.enqueue(msg); }
-      catch { this.clients.delete(c); }
+    const msg = encoder.encode("data: " + JSON.stringify(data) + "\n\n");
+    for (const client of this.clients) {
+      try { client.write(msg); } catch { this.clients.delete(client); }
     }
-  }
-
-  async getFreshStats(force = false) {
-    const now = Date.now();
-
-    if (!force && now - (this.last.ts || 0) < POLL_MS) return this.last;
-    if (this.fetching) return this.fetching;
-
-    this.fetching = (async () => {
-      const next = await fetchWaitingRoomStatus(this.env);
-
-      const updated = next ? { ...next, ts: Date.now() } : { ...this.last, ts: Date.now() };
-      this.last = updated;
-
-      // Append to history if this is a new timestamp
-      this.pushHistory(updated);
-
-      // Persist occasionally (every point is OK here; small data)
-      await this.state.storage.put("last", this.last);
-      await this.state.storage.put("history", this.history);
-
-      this.fetching = null;
-      return this.last;
-    })();
-
-    return this.fetching;
   }
 
   pushHistory(sample) {
-    // store only the fields we need for charting
-    const s = {
+    this.history.push({
       ts: sample.ts,
-      status: sample.status || "unknown",
-      active: Number(sample.estimated_total_active_users ?? 0),
-      queued: Number(sample.estimated_queued_users ?? 0),
-      wait: Number(sample.max_estimated_time_minutes ?? 0),
-    };
-
-    // avoid duplicates if called twice quickly
-    const last = this.history.length ? this.history[this.history.length - 1] : null;
-    if (last && last.ts === s.ts) return;
-
-    this.history.push(s);
-
-    // trim to rolling window
-    while (this.history.length > MAX_POINTS) this.history.shift();
-  }
-}
-
-function json(obj) {
-  return new Response(JSON.stringify(obj), {
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
-  });
-}
-
-async function fetchWaitingRoomStatus(env) {
-  if (!env.CF_API_TOKEN || !env.ZONE_ID || !env.WR_ID) {
-    return {
-      status: "missing_env",
-      estimated_queued_users: 0,
-      estimated_total_active_users: 0,
-      max_estimated_time_minutes: 0,
-    };
-  }
-
-  const api =
-    "https://api.cloudflare.com/client/v4/zones/" +
-    env.ZONE_ID +
-    "/waiting_rooms/" +
-    env.WR_ID +
-    "/status";
-
-  try {
-    const res = await fetch(api, {
-      headers: { Authorization: "Bearer " + env.CF_API_TOKEN },
+      active: Number(sample.estimated_total_active_users || 0),
+      queued: Number(sample.estimated_queued_users || 0),
+      wait: Number(sample.max_estimated_time_minutes || 0)
     });
-    const json = await res.json();
-    return json && json.result ? json.result : null;
-  } catch {
-    return null;
+    if (this.history.length > MAX_POINTS) this.history.shift();
+  }
+
+  // --- API INTERACTION ---
+
+  async fetchWaitingRoomStatus(wrId) {
+    const url = `https://api.cloudflare.com/client/v4/zones/${this.env.ZONE_ID}/waiting_rooms/${wrId}/status`;
+    try {
+        const res = await fetch(url, {
+            headers: { "Authorization": `Bearer ${this.env.CF_API_TOKEN}`, "Content-Type": "application/json" }
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return data.result;
+    } catch (e) { return null; }
+  }
+
+  async updateWaitingRoom(payload) {
+    // Correct Endpoint: /waiting_rooms/{id} (Not /status)
+    const url = `https://api.cloudflare.com/client/v4/zones/${this.env.ZONE_ID}/waiting_rooms/${this.roomId}`;
+    try {
+        const res = await fetch(url, {
+            method: "PATCH",
+            headers: { "Authorization": `Bearer ${this.env.CF_API_TOKEN}`, "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        });
+        
+        if (!res.ok) {
+            console.error("API Update Failed", res.status);
+            return false;
+        }
+        return true;
+    } catch (e) { 
+        console.error("Fetch Error", e);
+        return false; 
+    }
   }
 }
-
-
-
-

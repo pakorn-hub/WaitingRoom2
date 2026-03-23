@@ -5,316 +5,267 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
 
-    // Optional protection with ?k=
-    if (
-      env.DASH_KEY &&
-      (url.pathname === "/dashboard" ||
-        url.pathname === "/sse" ||
-        url.pathname === "/api/stats" ||
-        url.pathname === "/api/history")
-    ) {
-      if (url.searchParams.get("k") !== env.DASH_KEY) {
-        return new Response("Unauthorized", { status: 401 });
-      }
+    // 1. SSE PROXY
+    if (url.pathname.startsWith("/sse/")) {
+        const type = url.pathname.split("/")[2];
+        const wrId = getWrId(type, env);
+        if (!wrId) return new Response("Error: Missing ID", { status: 400 });
+        const id = env.WR_MONITOR.idFromName(type);
+        return env.WR_MONITOR.get(id).fetch(`https://do/sse?wr_id=${wrId}`);
     }
 
-    if (url.pathname === "/" || url.pathname === "/status") {
-      return Response.redirect(url.origin + "/dashboard" + url.search, 302);
+    // 2. CONTROL PROXY
+    if (url.pathname.startsWith("/control/")) {
+        if (req.method !== "POST") return new Response("Method 405", { status: 405 });
+        const type = url.pathname.split("/")[2];
+        const wrId = getWrId(type, env);
+        if (!wrId) return new Response("Error: Missing ID", { status: 400 });
+        
+        let body;
+        try { body = await req.json(); } catch(e) { return new Response("JSON Error", { status: 400 }); }
+
+        const id = env.WR_MONITOR.idFromName(type);
+        return env.WR_MONITOR.get(id).fetch(`https://do/control?wr_id=${wrId}`, {
+            method: "POST",
+            body: JSON.stringify(body),
+            headers: { "Content-Type": "application/json" }
+        });
     }
 
-    if (url.pathname === "/dashboard") {
-      return new Response(renderDashboard(), {
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
-      });
-    }
-
-    if (
-      url.pathname === "/sse" ||
-      url.pathname === "/api/stats" ||
-      url.pathname === "/api/history"
-    ) {
-      const id = env.WR_MONITOR.idFromName("global");
-      const stub = env.WR_MONITOR.get(id);
-      return stub.fetch("https://do" + url.pathname + url.search, { method: "GET" });
-    }
-
-    return new Response("OK", { status: 200 });
+    // 3. RENDER DASHBOARD
+    return new Response(renderDashboard(env), {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
   },
 };
 
-function renderDashboard() {
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>Waiting Room Live Monitor</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin:0; padding:20px; background:#f4f6f8; }
-    .grid { display:grid; grid-template-columns: repeat(4, 1fr); gap:16px; margin-bottom:16px; }
-    .card { background:#fff; padding:18px; border-radius:14px; box-shadow:0 1px 3px rgba(0,0,0,.10); }
-    .label { font-size:12px; font-weight:800; color:#64748b; text-transform:uppercase; margin-bottom:8px; letter-spacing:.04em; }
-    .metric { font-size:44px; font-weight:900; line-height:1.0; }
-    .sub { color:#64748b; font-size:12px; margin-top:8px; }
-    .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:#ccc; margin-left:6px; vertical-align:middle; }
-    .dot.connected { background:#22c55e; box-shadow:0 0 6px #22c55e; }
-    .chart { background:#fff; border-radius:14px; padding:14px; height:420px; box-shadow:0 1px 3px rgba(0,0,0,.10); }
-    @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
-    @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
-  </style>
-</head>
-<body>
-
-  <div class="grid">
-    <div class="card">
-      <div class="label">Status <span id="dot" class="dot"></span></div>
-      <div class="metric" id="status">—</div>
-      <div class="sub" id="updated">Last sample: —</div>
-    </div>
-
-    <div class="card">
-      <div class="label">Estimated Active</div>
-      <div class="metric" id="active-count">0</div>
-      <div class="sub">Raw value (glitch-filtered)</div>
-    </div>
-
-    <div class="card">
-      <div class="label">Estimated Queued</div>
-      <div class="metric" id="queue-count">0</div>
-      <div class="sub">Raw value (glitch-filtered)</div>
-    </div>
-
-    <div class="card">
-      <div class="label">Max Est. Wait (min)</div>
-      <div class="metric" id="wait-count">0</div>
-      <div class="sub">From status API</div>
-    </div>
-  </div>
-
-  <div class="chart">
-    <canvas id="c"></canvas>
-  </div>
-
-  <script>
-    const dot = document.getElementById("dot");
-    const $ = (id) => document.getElementById(id);
-
-    // ===== chart tuning =====
-    const EMA_ALPHA = 0.25;
-    const ZERO_GLITCH_MS = 20000;
-
-    let smoothActive = null;
-    let smoothQueued = null;
-    let lastGoodActive = { v: 0, ts: 0 };
-    let lastGoodQueued = { v: 0, ts: 0 };
-
-    function ewma(x, prev, a) {
-      return prev === null ? x : (a * x + (1 - a) * prev);
-    }
-
-    function fixZeroGlitch(raw, status, lastGood) {
-      const now = Date.now();
-      const isQueueing = (status === "queueing");
-      const isGlitchZero =
-        raw === 0 &&
-        lastGood.v > 0 &&
-        isQueueing &&
-        (now - lastGood.ts) < ZERO_GLITCH_MS;
-
-      if (isGlitchZero) return { value: lastGood.v, lastGood };
-      if (raw > 0 || !isQueueing) lastGood = { v: raw, ts: now };
-      return { value: raw, lastGood };
-    }
-
-    function fmtTick(ts) {
-      return new Date(ts).toLocaleTimeString([], { hour12:false, hour:"2-digit", minute:"2-digit" });
-    }
-    function fmtFull(ts) {
-      return new Date(ts).toLocaleTimeString([], { hour12:false });
-    }
-
-    const activePoints = [];
-    const queuedPoints = [];
-
-    const chart = new Chart(document.getElementById("c").getContext("2d"), {
-      type: "line",
-      data: {
-        datasets: [
-          { label:"Active (smoothed)", data: activePoints, parsing:false, tension:0.25, fill:true, pointRadius:0,
-            borderColor:"#2563eb", backgroundColor:"#2563eb10" },
-          { label:"Queued (smoothed)", data: queuedPoints, parsing:false, tension:0.25, fill:true, pointRadius:0,
-            borderColor:"#ea580c", backgroundColor:"#ea580c10" }
-        ]
-      },
-      options: {
-        responsive:true,
-        maintainAspectRatio:false,
-        animation:{ duration:0 },
-        scales: {
-          x: {
-            type:"linear",
-            ticks: { maxTicksLimit: 10, callback: (v) => fmtTick(v), maxRotation:0 },
-            grid: { display:false }
-          },
-          y: { beginAtZero:true }
-        },
-        plugins: {
-          tooltip: {
-            callbacks: {
-              title: (items) => items?.length ? fmtFull(items[0].parsed.x) : ""
-            }
-          }
-        }
-      }
-    });
-
-    function pushPoint(arr, pt, maxPoints) {
-      arr.push(pt);
-      while (arr.length > maxPoints) arr.shift();
-    }
-
-    // These will be set from /api/history on load
-    let POLL_MS = 5000;
-    let MAX_POINTS = 120;
-    let HISTORY_MINUTES = 30;
-
-    function applyLatest(latest) {
-      const status = latest.status || "unknown";
-      const ts = Number(latest.ts ?? Date.now());
-
-      const activeRaw = Number(latest.estimated_total_active_users ?? 0);
-      const queuedRaw = Number(latest.estimated_queued_users ?? 0);
-      const waitRaw = Number(latest.max_estimated_time_minutes ?? 0);
-
-      const a = fixZeroGlitch(activeRaw, status, lastGoodActive);
-      lastGoodActive = a.lastGood;
-      const q = fixZeroGlitch(queuedRaw, status, lastGoodQueued);
-      lastGoodQueued = q.lastGood;
-
-      const activeFixed = a.value;
-      const queuedFixed = q.value;
-
-      smoothActive = ewma(activeFixed, smoothActive, EMA_ALPHA);
-      smoothQueued = ewma(queuedFixed, smoothQueued, EMA_ALPHA);
-
-      $("status").innerText = status;
-      $("active-count").innerText = Math.round(activeFixed);
-      $("queue-count").innerText = Math.round(queuedFixed);
-      $("wait-count").innerText = Math.round(waitRaw);
-
-      const ageSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-      $("updated").innerText = "Last sample: " + fmtFull(ts) + " (age " + ageSec + "s)";
-
-      // update chart range
-      const oldest = activePoints.length ? activePoints[0].x : (ts - HISTORY_MINUTES*60*1000);
-      chart.options.scales.x.min = oldest;
-      chart.options.scales.x.max = ts;
-    }
-
-    async function bootstrap() {
-      // Load server-side history so reload keeps the graph
-      const r = await fetch("/api/history" + location.search, { cache:"no-store" });
-      const data = await r.json();
-
-      POLL_MS = Number(data.poll_ms ?? 5000);
-      HISTORY_MINUTES = Number(data.history_minutes ?? 30);
-      MAX_POINTS = Math.ceil((HISTORY_MINUTES * 60 * 1000) / POLL_MS);
-
-      // Fill points from history
-      activePoints.length = 0;
-      queuedPoints.length = 0;
-
-      const hist = Array.isArray(data.history) ? data.history : [];
-      // Ensure at least a full window: backfill zeros if needed
-      const now = Date.now();
-      const want = MAX_POINTS;
-      const missing = Math.max(0, want - hist.length);
-
-      for (let i = missing; i > 0; i--) {
-        const x = now - i * POLL_MS;
-        activePoints.push({ x, y: 0 });
-        queuedPoints.push({ x, y: 0 });
-      }
-
-      for (const s of hist) {
-        const x = Number(s.ts);
-        activePoints.push({ x, y: Number(s.active ?? 0) });
-        queuedPoints.push({ x, y: Number(s.queued ?? 0) });
-      }
-
-      // Trim if too long
-      while (activePoints.length > MAX_POINTS) activePoints.shift();
-      while (queuedPoints.length > MAX_POINTS) queuedPoints.shift();
-
-      // Set smoothing baselines from last real point
-      if (activePoints.length) smoothActive = activePoints[activePoints.length - 1].y;
-      if (queuedPoints.length) smoothQueued = queuedPoints[queuedPoints.length - 1].y;
-
-      // Apply latest cards
-      if (data.latest) applyLatest(data.latest);
-
-      chart.update("none");
-    }
-
-    // Live updates (SSE)
-    function startSSE() {
-      const es = new EventSource("/sse" + location.search);
-      es.onopen = () => dot.classList.add("connected");
-      es.onerror = () => dot.classList.remove("connected");
-
-      es.onmessage = (e) => {
-        try {
-          const latest = JSON.parse(e.data);
-
-          // push one new point using smoothed values
-          const status = latest.status || "unknown";
-          const ts = Number(latest.ts ?? Date.now());
-          const activeRaw = Number(latest.estimated_total_active_users ?? 0);
-          const queuedRaw = Number(latest.estimated_queued_users ?? 0);
-
-          const a = fixZeroGlitch(activeRaw, status, lastGoodActive);
-          lastGoodActive = a.lastGood;
-          const q = fixZeroGlitch(queuedRaw, status, lastGoodQueued);
-          lastGoodQueued = q.lastGood;
-
-          smoothActive = ewma(a.value, smoothActive, EMA_ALPHA);
-          smoothQueued = ewma(q.value, smoothQueued, EMA_ALPHA);
-
-          pushPoint(activePoints, { x: ts, y: Math.round(smoothActive) }, MAX_POINTS);
-          pushPoint(queuedPoints, { x: ts, y: Math.round(smoothQueued) }, MAX_POINTS);
-
-          applyLatest(latest);
-          chart.update("none");
-        } catch {}
-      };
-
-      // Fallback polling if SSE drops
-      setInterval(async () => {
-        if (dot.classList.contains("connected")) return;
-        try {
-          const r = await fetch("/api/stats" + location.search, { cache: "no-store" });
-          const latest = await r.json();
-          // treat it as a live update
-          const ts = Number(latest.ts ?? Date.now());
-          pushPoint(activePoints, { x: ts, y: Number(latest.estimated_total_active_users ?? 0) }, MAX_POINTS);
-          pushPoint(queuedPoints, { x: ts, y: Number(latest.estimated_queued_users ?? 0) }, MAX_POINTS);
-          applyLatest(latest);
-          chart.update("none");
-        } catch {}
-      }, 3000);
-    }
-
-    (async () => {
-      try { await bootstrap(); } catch (e) { console.error(e); }
-      startSSE();
-    })();
-  </script>
-
-</body>
-</html>`;
+function getWrId(type, env) {
+    if (type === "splash") return env.WR_ID_SPLASH;
+    if (type === "booking") return env.WR_ID_BOOKING;
+    if (type === "payment") return env.WR_ID_PAYMENT;
+    return null;
 }
 
+function renderDashboard(env) {
+  const zoneId = env.ZONE_ID;
+  const idSplash = env.WR_ID_SPLASH;
+  const idBooking = env.WR_ID_BOOKING;
+  const idPayment = env.WR_ID_PAYMENT;
+  
+  return `<!DOCTYPE html>
+&lt;html lang="en"&gt;
+&lt;head&gt;
+    &lt;meta charset="UTF-8"&gt;
+    &lt;meta name="viewport" content="width=device-width, initial-scale=1.0"&gt;
+    &lt;title&gt;AIS Mission Control&lt;/title&gt;
+    &lt;link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;900&display=swap" rel="stylesheet"&gt;
+    &lt;style&gt;
+        :root { --ais-green:#87C340; --bg:#0b0e14; --card:#151921; --border:#2a2f3a; --text:#fff; --muted:#94a3b8; --danger:#ef4444; }
+        body { margin:0; background:var(--bg); color:var(--text); font-family:'Inter',sans-serif; -webkit-font-smoothing:antialiased; }
+        
+        /* HEADER */
+        .header { padding:16px 32px; background:rgba(11,14,20,0.95); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; position:sticky; top:0; z-index:100; backdrop-filter:blur(10px); }
+        .brand { font-size:18px; font-weight:800; color:var(--ais-green); display:flex; align-items:center; gap:10px; }
+        .system-status { font-size:11px; font-weight:700; color:var(--ais-green); background:rgba(135,195,64,0.1); padding:6px 12px; border-radius:99px; border:1px solid rgba(135,195,64,0.2); display:flex; align-items:center; gap:8px; }
+        .dot { width:6px; height:6px; background:currentColor; border-radius:50%; box-shadow:0 0 8px currentColor; animation:pulse 2s infinite; }
 
+        /* LAYOUT */
+        .container { max-width:1400px; margin:0 auto; padding:40px 20px; }
+        .grid { display:grid; grid-template-columns:1fr 40px 1fr 40px 1fr; gap:16px; align-items:start; }
+        .arrow { font-size:24px; color:var(--border); display:flex; justify-content:center; margin-top:100px; user-select:none; }
 
+        /* CARDS */
+        .card { background:var(--card); border-radius:16px; padding:24px; border:1px solid var(--border); box-shadow:0 4px 6px -1px rgba(0,0,0,0.1); transition:transform 0.2s; position:relative; }
+        .card:hover { border-color:#3f4652; transform:translateY(-2px); }
+        .card-header { display:flex; justify-content:space-between; margin-bottom:20px; }
+        .room-name { font-size:14px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:1px; }
+        
+        .badge { padding:4px 10px; border-radius:6px; font-size:10px; font-weight:800; text-transform:uppercase; }
+        .badge.green { background:rgba(135,195,64,0.15); color:var(--ais-green); border:1px solid rgba(135,195,64,0.3); }
+        .badge.red { background:rgba(239,68,68,0.15); color:var(--danger); border:1px solid rgba(239,68,68,0.3); animation:flashRed 2s infinite; }
+        .badge.load { background:#333; color:#777; }
 
+        /* METRICS */
+        .metric-box { background:rgba(0,0,0,0.2); padding:16px; border-radius:8px; border:1px solid rgba(255,255,255,0.05); text-align:center; margin-bottom:12px; }
+        .metric-val { font-size:28px; font-weight:800; color:#fff; font-variant-numeric:tabular-nums; margin-bottom:4px; }
+        .metric-lbl { font-size:10px; color:var(--muted); font-weight:700; text-transform:uppercase; }
+        
+        .vel-bar { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); background:rgba(0,0,0,0.2); padding:8px 12px; border-radius:6px; margin-bottom:20px; border:1px solid rgba(255,255,255,0.03); }
+        .vel-val.pos { color:var(--ais-green); } .vel-val.neg { color:var(--danger); }
+
+        /* BUTTONS */
+        .btn { display:flex; justify-content:center; align-items:center; width:100%; padding:12px; background:#232730; color:#e2e8f0; text-decoration:none; border-radius:8px; font-size:12px; font-weight:600; transition:all 0.2s; border:1px solid #333; cursor:pointer; margin-bottom:8px; user-select:none; }
+        .btn:hover { background:#2d323b; color:#fff; border-color:#555; }
+        .btn-danger { border-color:rgba(239,68,68,0.4); color:var(--danger); background:rgba(239,68,68,0.05); }
+        .btn-danger:hover { background:rgba(239,68,68,0.15); border-color:var(--danger); }
+        
+        /* MODAL */
+        .modal-overlay { display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.85); backdrop-filter:blur(6px); z-index:999; justify-content:center; align-items:center; }
+        .modal { background:#1a1e26; padding:32px; border-radius:16px; width:420px; text-align:center; border:1px solid #333; box-shadow:0 20px 50px rgba(0,0,0,0.7); }
+        .modal h3 { margin:0 0 12px 0; color:#fff; font-size:18px; }
+        .modal p { color:var(--muted); font-size:14px; margin-bottom:24px; line-height:1.5; }
+        .input-safety { width:100%; padding:14px; background:#111; border:1px solid #444; color:#fff; border-radius:8px; margin-bottom:20px; text-align:center; font-weight:800; font-size:18px; letter-spacing:2px; text-transform:uppercase; box-sizing:border-box; }
+        .input-safety:focus { border-color:var(--ais-green); outline:none; }
+        .modal-actions { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+
+        @keyframes pulse { 0%{opacity:1} 50%{opacity:0.5} 100%{opacity:1} }
+        @keyframes flashRed { 0%{border-color:rgba(239,68,68,0.3)} 50%{border-color:rgba(239,68,68,0.8)} 100%{border-color:rgba(239,68,68,0.3)} }
+        .skeleton { color:transparent; background:#333; border-radius:4px; animation:pulse 1s infinite alternate; }
+
+        @media(max-width:1024px){ .grid{grid-template-columns:1fr; gap:32px;} .arrow{transform:rotate(90deg); margin:0; padding:20px 0;} }
+    &lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+
+    <div class="header">
+        <div class="brand">
+            &lt;svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#87C340" stroke-width="2"&gt;&lt;path d="M13 2L3 14H12L11 22L21 10H12L13 2Z"/&gt;&lt;/svg&gt;
+            AIS <span>Mission Control</span>
+        </div>
+        <div class="system-status"><div class="dot"></div> System Live</div>
+    </div>
+
+    <div class="container">
+        <div class="grid">
+            <!-- ROOM 1 -->
+            <div class="card" id="card-splash">
+                <div class="card-header"><div><span class="room-name">Room A: Splash</span></div><span id="st-splash" class="badge loading">Scanning</span></div>
+                <div class="metric-box"><div class="metric-val" id="act-splash"><span class="skeleton">---</span></div><div class="metric-lbl">Active Users</div></div>
+                <div class="metric-box"><div class="metric-val" id="qu-splash"><span class="skeleton">---</span></div><div class="metric-lbl">In Queue</div></div>
+                <div class="vel-bar"><span>Flow Rate</span><span class="vel-val" id="vel-splash">--</span></div>
+                <a href="https://dash.cloudflare.com/${zoneId}/traffic/waiting-rooms/${idSplash}" target="_blank" rel="noopener noreferrer" class="btn">⚙️ Configure</a>
+            </div>
+            <div class="arrow">➜</div>
+            <!-- ROOM 2 -->
+            <div class="card" id="card-booking">
+                <div class="card-header"><div><span class="room-name">Room B: Booking</span></div><span id="st-booking" class="badge loading">Scanning</span></div>
+                <div class="metric-box"><div class="metric-val" id="act-booking"><span class="skeleton">---</span></div><div class="metric-lbl">Shopping</div></div>
+                <div class="metric-box"><div class="metric-val" id="qu-booking"><span class="skeleton">---</span></div><div class="metric-lbl">In Queue</div></div>
+                <div class="vel-bar"><span>Flow Rate</span><span class="vel-val" id="vel-booking">--</span></div>
+                &lt;button onclick="openSafetyModal('booking', 'stop')" class="btn btn-danger"&gt;🚨 STOP QUEUE&lt;/button&gt;
+                &lt;button onclick="openSafetyModal('booking', 'resume')" class="btn"&gt;��️ Resume Flow&lt;/button&gt;
+            </div>
+            <div class="arrow">➜</div>
+            <!-- ROOM 3 -->
+            <div class="card" id="card-payment">
+                <div class="card-header"><div><span class="room-name">Room C: Payment</span></div><span id="st-payment" class="badge loading">Scanning</span></div>
+                <div class="metric-box"><div class="metric-val" id="act-payment"><span class="skeleton">---</span></div><div class="metric-lbl">Processing</div></div>
+                <div class="metric-box"><div class="metric-val" id="qu-payment"><span class="skeleton">---</span></div><div class="metric-lbl">Held Back</div></div>
+                <div class="vel-bar"><span>Flow Rate</span><span class="vel-val" id="vel-payment">--</span></div>
+                &lt;button onclick="openSafetyModal('payment', 'stop')" class="btn btn-danger"&gt;🚨 STOP PAYMENT&lt;/button&gt;
+                &lt;button onclick="openSafetyModal('payment', 'resume')" class="btn"&gt;▶️ Resume Flow&lt;/button&gt;
+            </div>
+        </div>
+    </div>
+
+    <!-- SAFETY MODAL -->
+    <div id="modal-overlay" class="modal-overlay">
+        <div class="modal">
+            <h3 id="modal-title">Confirm Action</h3>
+            <p id="modal-desc">...</p>
+            <div style="text-align:left; font-size:11px; color:#94a3b8; margin-bottom:8px; font-weight:700;">TYPE "<span id="match-word" style="color:#fff;"></span>" TO CONFIRM:</div>
+            &lt;input type="text" id="safety-input" class="input-safety" placeholder="TYPE HERE" autocomplete="off"&gt;
+            <div class="modal-actions">
+                &lt;button onclick="closeModal()" class="btn" style="background:#333; margin:0;"&gt;Cancel&lt;/button&gt;
+                &lt;button id="modal-confirm-btn" class="btn btn-danger" style="margin:0;" disabled&gt;LOCKED&lt;/button&gt;
+            </div>
+        </div>
+    </div>
+
+    &lt;script&gt;
+        // Prevent accidental closing of tab during operations
+        window.onbeforeunload = function() {
+            return "You are monitoring a live system. Are you sure you want to leave?";
+        };
+
+        // UI UPDATER
+        function update(t, d) {
+            document.getElementById('act-'+t).innerText = (d.estimated_total_active_users||0).toLocaleString();
+            document.getElementById('qu-'+t).innerText = (d.estimated_queued_users||0).toLocaleString();
+            const vel = d.velocity||0;
+            const el = document.getElementById('vel-'+t);
+            el.innerText = (vel>0?"+":"")+vel+"/s";
+            el.className = "vel-val " + (vel>0?"pos":(vel<0?"neg":""));
+            const bg = document.getElementById('st-'+t);
+            if(d.status==='queueing'){ bg.innerText="QUEUE ACTIVE"; bg.className="badge red"; }
+            else{ bg.innerText="FLOWING"; bg.className="badge green"; }
+        }
+        function connect(t) {
+            const s = new EventSource("/sse/"+t);
+            s.onmessage = e => { try{update(t,JSON.parse(e.data))}catch(e){} };
+        }
+        connect('splash'); connect('booking'); connect('payment');
+
+        // SAFETY INTERLOCK
+        let pending = null;
+        const modal = document.getElementById('modal-overlay');
+        const inp = document.getElementById('safety-input');
+        const btn = document.getElementById('modal-confirm-btn');
+        const matchSpan = document.getElementById('match-word');
+
+        function openSafetyModal(room, action) {
+            pending = { room, action };
+            modal.style.display = 'flex';
+            inp.value = "";
+            btn.disabled = true;
+            btn.innerText = "LOCKED";
+            
+            if(action === 'stop') {
+                document.getElementById('modal-title').innerText = "⚠️ EMERGENCY STOP";
+                document.getElementById('modal-desc').innerText = "You are about to ENABLE 'Queue All'. No new users will enter. Use this only if the backend is failing.";
+                pending.word = "STOP";
+                btn.className = "btn btn-danger";
+            } else {
+                document.getElementById('modal-title').innerText = "Resume Flow";
+                document.getElementById('modal-desc').innerText = "You are about to DISABLE 'Queue All' and restore flow (2000 users/min).";
+                pending.word = "RESUME";
+                btn.className = "btn";
+            }
+            matchSpan.innerText = pending.word;
+            setTimeout(() => inp.focus(), 100);
+        }
+
+        inp.onkeyup = function() {
+            if(!pending) return;
+            if(this.value.toUpperCase().trim() === pending.word) {
+                btn.disabled = false;
+                btn.innerText = "CONFIRM " + pending.word;
+                this.style.borderColor = "#87C340";
+                this.style.color = "#87C340";
+            } else {
+                btn.disabled = true;
+                btn.innerText = "LOCKED";
+                this.style.borderColor = "#444";
+                this.style.color = "#fff";
+            }
+        };
+
+        function closeModal() { modal.style.display='none'; pending=null; }
+
+        btn.onclick = async () => {
+            if(!pending || btn.disabled) return;
+            const originalText = btn.innerText;
+            btn.innerText = "EXECUTING...";
+            btn.style.opacity = "0.7";
+            
+            try {
+                const apiAction = pending.action === 'stop' ? 'emergency_stop' : 'resume';
+                const res = await fetch('/control/' + pending.room, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ action: apiAction })
+                });
+                const data = await res.json();
+                if(data.success) closeModal();
+                else alert("Command Failed. Check Permissions.");
+            } catch(e) { alert("Network Error"); }
+            
+            btn.innerText = originalText;
+            btn.style.opacity = "1";
+        };
+        
+        modal.onclick = (e) => { if(e.target===modal) closeModal(); }
+    &lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;`;
+}
